@@ -1,64 +1,78 @@
-name: Update profile cards
+name: Profile
 
 on:
+  issues:
+    types: [opened]        # un visiteur fait avancer l'athlète
   schedule:
     - cron: "17 3 * * *"   # une fois par jour
   push:
     branches: [main]
-    paths: ["scripts/**", ".github/workflows/profile.yml"]
+    paths: ["scripts/**", "tests/**", ".github/workflows/profile.yml"]
+  pull_request:
   workflow_dispatch:
 
 permissions:
-  contents: write
-
-concurrency:
-  group: profile-cards
-  cancel-in-progress: true
+  contents: read
 
 jobs:
-  update:
+  test:
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - run: python3 -m unittest discover -s tests
 
-      - name: Préparer le dossier de sortie
-        run: mkdir -p "$RUNNER_TEMP/out"
+  update:
+    needs: test
+    # test est sauté pour une issue ou le cron : update doit quand même tourner
+    if: >-
+      !cancelled() && needs.test.result != 'failure' && github.event_name != 'pull_request' &&
+      (github.event_name != 'issues' || startsWith(github.event.issue.title, 'race:'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      issues: write
+    # Un seul passage à la fois. GitHub ne garde qu'un passage en attente, mais chaque passage
+    # traite toutes les issues ouvertes : aucun clic n'est perdu.
+    concurrency:
+      group: profile-update
+      cancel-in-progress: false
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+      STATE_DIR: ${{ github.workspace }}/state
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
 
-      - name: Carte d'activité GitHub
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          GH_USER: ${{ github.repository_owner }}
-          OUT: ${{ runner.temp }}/out/stats.svg
-        run: python3 scripts/stats.py
+      - name: Récupérer la course en cours
+        uses: actions/checkout@v4
+        with:
+          ref: race
+          path: state
 
-      - name: Carte Latest work
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          GH_USER: ${{ github.repository_owner }}
-          OUT: ${{ runner.temp }}/out/repos.svg
-        run: python3 scripts/repos.py
+      - name: Avancer la course, et rafraîchir les données hors clic
+        run: python3 scripts/update.py ${{ github.event_name == 'issues' && 'move' || 'refresh' }}
 
-      - name: Carte Featured project (Seego)
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          GH_USER: ${{ github.repository_owner }}
-          # Optionnel : repo variable PROJECT_REPO = "owner/repo" si Seego n'est pas détecté automatiquement
-          PROJECT_REPO: ${{ vars.PROJECT_REPO }}
-          PROJECT_NAME: seego
-          PROJECT_TAGLINE: Collaborative trip-planning web app
-          PROJECT_URL: https://seego.fr
-          OUT: ${{ runner.temp }}/out/project.svg
-        run: python3 scripts/project.py
-
-      # Tout vit sur une branche dédiée (1 seul commit, écrasé à chaque fois)
-      # => l'historique de main reste propre.
-      - name: Publier sur la branche output
+      # La branche race garde un seul commit, écrasé à chaque fois : l'historique de main reste propre.
+      - name: Publier la course
         run: |
-          cd "$RUNNER_TEMP/out"
-          git init -q -b output
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add .
-          git commit -q -m "chore: update profile cards"
-          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
-          git push -f origin output
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          cd state
+          git checkout -q --orphan next
+          git add -A
+          git commit -q -m "chore: update race"
+          git push -q -f origin HEAD:race
+
+      - name: Répondre aux visiteurs
+        run: python3 scripts/update.py reply
+
+      - name: Publier la liste Seego si elle a changé
+        run: |
+          git diff --quiet -- README.md && exit 0
+          git add README.md
+          git commit -q -m "chore: refresh Seego pull requests"
+          git pull -q --rebase origin main
+          git push -q origin HEAD:main
